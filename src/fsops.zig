@@ -21,6 +21,13 @@ pub fn exists(io: std.Io, abs_path: []const u8) bool {
     return true;
 }
 
+/// True when `abs_path` is a directory.
+pub fn isDir(io: std.Io, abs_path: []const u8) bool {
+    var dir = cwd().openDir(io, abs_path, .{}) catch return false;
+    dir.close(io);
+    return true;
+}
+
 /// Creates an empty file. Fails with `error.PathAlreadyExists` when something
 /// is already there, so a validated name can never clobber silently.
 pub fn createFile(io: std.Io, abs_path: []const u8) !void {

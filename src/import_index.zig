@@ -408,6 +408,28 @@ fn isPathLiteral(raw: []const u8) bool {
     return std.mem.eql(u8, ext, ".zig") or std.mem.eql(u8, ext, ".zon");
 }
 
+/// Byte range of one identifier token in `source`.
+pub const IdentRange = struct { start: usize, end: usize };
+
+/// Every identifier *token* in `source` whose text equals `name`, found with
+/// the Zig tokenizer (never a text search, so strings and comments are
+/// excluded). Used by the binding rename. Caller owns the slice.
+pub fn identifierOccurrences(gpa: std.mem.Allocator, source: [:0]const u8, name: []const u8) ![]IdentRange {
+    var out = std.ArrayList(IdentRange).empty;
+    errdefer out.deinit(gpa);
+
+    var tokenizer = std.zig.Tokenizer.init(source);
+    while (true) {
+        const token = tokenizer.next();
+        if (token.tag == .eof) break;
+        if (token.tag != .identifier) continue;
+        const text = source[token.loc.start..token.loc.end];
+        if (!std.mem.eql(u8, text, name)) continue;
+        try out.append(gpa, .{ .start = token.loc.start, .end = token.loc.end });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 fn fileExists(io: std.Io, abs: []const u8) bool {
     std.Io.Dir.cwd().access(io, abs, .{}) catch return false;
     return true;
@@ -417,6 +439,23 @@ fn fileExists(io: std.Io, abs: []const u8) bool {
 
 fn testIndex(gpa: std.mem.Allocator, root: []const u8) !Index {
     return Index.init(gpa, root);
+}
+
+test "identifierOccurrences finds identifier tokens only" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\const math = @import("utils/math.zig");
+        \\const s = "math is not code"; // math comment
+        \\pub fn f() void { _ = math; _ = s; }
+    ;
+    const z = try gpa.dupeSentinel(u8, source, 0);
+    defer gpa.free(z);
+    const ranges = try identifierOccurrences(gpa, z, "math");
+    defer gpa.free(ranges);
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    for (ranges) |r| {
+        try std.testing.expectEqualStrings("math", source[r.start..r.end]);
+    }
 }
 
 test "imports of a project file are recorded with resolved paths" {
