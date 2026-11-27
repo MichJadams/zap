@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(zig:*)",
+      "powershell",
+      "Shell(mkdir:*)",
+      "Shell(Select-Object:*)",
+      "Shell(rmdir /s /q C:\\Users\\mjada\\source\\repos\\zap\\_probe 2>nul & echo cleaned)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
