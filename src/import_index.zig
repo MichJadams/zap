@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const paths = @import("paths.zig");
+const document = @import("document.zig");
 
 /// One `@import("literal")` occurrence inside an indexed file.
 pub const Import = struct {
@@ -435,10 +436,119 @@ fn fileExists(io: std.Io, abs: []const u8) bool {
     return true;
 }
 
+/// Wraps every project-path `@import("...")` literal (and the binding of a
+/// top-level `const x = @import("...")`) in document control markers, so a
+/// file loaded from disk gains editable dots on its import lines. Markers
+/// render back to the exact original text, so `Document.rendered` round-trips.
+/// Unparseable files are returned unchanged. Caller owns the result.
+pub fn markupImports(gpa: std.mem.Allocator, source: []const u8) ![]u8 {
+    const z = try gpa.dupeSentinel(u8, source, 0);
+    defer gpa.free(z);
+    var tree = std.zig.Ast.parse(gpa, z, .{ .mode = .zig }) catch return gpa.dupe(u8, source);
+    defer tree.deinit(gpa);
+
+    const Repl = struct { start: usize, end: usize, kind_byte: u8 };
+    var repls = std.ArrayList(Repl).empty;
+    defer repls.deinit(gpa);
+
+    // Bindings of top-level `const <name> = @import("<path>")`.
+    for (tree.rootDecls()) |decl| {
+        const var_decl = tree.fullVarDecl(decl) orelse continue;
+        const init_node = var_decl.ast.init_node.unwrap() orelse continue;
+        if (!isPathImport(&tree, init_node)) continue;
+        const name_token = var_decl.ast.mut_token + 1;
+        if (tree.tokenTag(name_token) != .identifier) continue;
+        const start = tree.tokens.items(.start)[name_token];
+        try repls.append(gpa, .{
+            .start = start,
+            .end = start + tree.tokenSlice(name_token).len,
+            .kind_byte = document.ControlKind.decl_binding.byte(),
+        });
+    }
+
+    // Every `@import("<path>")` literal's content.
+    const node_count = tree.nodes.items(.tag).len;
+    for (0..node_count) |i| {
+        const node: std.zig.Ast.Node.Index = @enumFromInt(@as(u32, @intCast(i)));
+        if (!isPathImport(&tree, node)) continue;
+        var buf: [2]std.zig.Ast.Node.Index = undefined;
+        const params = tree.builtinCallParams(&buf, node).?;
+        const lit_token = tree.nodeMainToken(params[0]);
+        const slice = tree.tokenSlice(lit_token);
+        const start = tree.tokens.items(.start)[lit_token];
+        try repls.append(gpa, .{
+            .start = start + 1, // inside the quotes
+            .end = start + slice.len - 1,
+            .kind_byte = document.ControlKind.import_module.byte(),
+        });
+    }
+
+    // Splice back-to-front so earlier offsets stay valid.
+    std.mem.sort(Repl, repls.items, {}, struct {
+        fn gt(_: void, a: Repl, b: Repl) bool {
+            return a.start > b.start;
+        }
+    }.gt);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, source);
+    for (repls.items) |r| {
+        try out.insertSlice(gpa, r.end, &[_]u8{document.close_byte});
+        try out.insertSlice(gpa, r.start, &[_]u8{ document.open_byte, r.kind_byte });
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// True when `node` is `@import("<literal>")` with a project-path literal.
+fn isPathImport(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
+    const tag = tree.nodeTag(node);
+    if (tag != .builtin_call_two and tag != .builtin_call_two_comma and
+        tag != .builtin_call and tag != .builtin_call_comma) return false;
+    const builtin_token = tree.nodeMainToken(node);
+    if (!std.mem.eql(u8, tree.tokenSlice(builtin_token), "@import")) return false;
+    var buf: [2]std.zig.Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, node) orelse return false;
+    if (params.len < 1 or tree.nodeTag(params[0]) != .string_literal) return false;
+    const slice = tree.tokenSlice(tree.nodeMainToken(params[0]));
+    if (slice.len < 2 or slice[0] != '"') return false;
+    return isPathLiteral(slice[1 .. slice.len - 1]);
+}
+
 // ---- tests ------------------------------------------------------------------
 
 fn testIndex(gpa: std.mem.Allocator, root: []const u8) !Index {
     return Index.init(gpa, root);
+}
+
+test "markupImports wraps path imports and round-trips through Document" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\const std = @import("std");
+        \\const math = @import("utils/math.zig");
+        \\pub fn main() void {}
+        \\
+    ;
+    const marked = try markupImports(gpa, source);
+    defer gpa.free(marked);
+
+    // The std import is external: untouched. The math import gets binding and
+    // module markers.
+    try std.testing.expect(std.mem.indexOf(u8, marked, "\x01dstd\x02") == null);
+    try std.testing.expect(std.mem.indexOf(u8, marked, "const \x01dmath\x02 = @import(\"\x01mutils/math.zig\x02\")") != null);
+
+    // Rendering the document restores the exact original bytes (seed appends
+    // its own trailing dot, so compare only the source prefix).
+    var doc = document.Document.init(gpa);
+    defer doc.deinit();
+    try doc.seed(marked);
+    const rendered = try doc.rendered(gpa);
+    defer gpa.free(rendered);
+    try std.testing.expectEqualStrings(source, rendered[0..source.len]);
+
+    // The marked-up file exposes the import as editable controls.
+    try std.testing.expect(doc.firstOfKind(.import_module) != null);
+    try std.testing.expect(doc.firstOfKind(.decl_binding) != null);
 }
 
 test "identifierOccurrences finds identifier tokens only" {

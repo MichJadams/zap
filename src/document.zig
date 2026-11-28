@@ -790,6 +790,23 @@ pub const Document = struct {
         }
     }
 
+    /// Removes the whole declaration containing the control at `index`: from
+    /// the start of its line through its terminating `;` and newline. This is
+    /// the deletion rule for single-line declarations such as imports (used by
+    /// the broken-import quick fix).
+    pub fn removeDeclaration(self: *Document, index: usize) !void {
+        const ctl = self.control(index) orelse return error.NoSuchControl;
+        const text = self.text.items;
+        const line_start = if (std.mem.lastIndexOfScalar(u8, text[0..ctl.outer_start], '\n')) |at| at + 1 else 0;
+        // The declaration ends at its first `;`; fall back to the line end.
+        var end = std.mem.indexOfScalarPos(u8, text, ctl.end, ';') orelse
+            std.mem.indexOfScalarPos(u8, text, ctl.outer_start, '\n') orelse text.len;
+        if (end < text.len and text[end] == ';') end += 1;
+        if (end < text.len and text[end] == '\r') end += 1;
+        if (end < text.len and text[end] == '\n') end += 1;
+        try self.text.replaceRange(self.gpa, line_start, end - line_start, "");
+    }
+
     /// Text with all markers removed, ready to be written to disk.
     pub fn rendered(self: *const Document, gpa: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
@@ -838,6 +855,25 @@ fn visibleWidth(text: []const u8, next_kind: ControlKind) usize {
         i += 1;
     }
     return width;
+}
+
+test "removeDeclaration deletes the whole import line" {
+    const gpa = std.testing.allocator;
+    var doc = Document.init(gpa);
+    defer doc.deinit();
+
+    _ = try doc.addImport("math", "utils/math.zig");
+    _ = try doc.addImport("other", "other.zig");
+
+    // Remove the math import via its module control.
+    const math_module = doc.firstOfKind(.import_module).?;
+    try std.testing.expectEqualStrings("utils/math.zig", doc.valueText(math_module));
+    try doc.removeDeclaration(math_module);
+
+    const rendered = try doc.rendered(gpa);
+    defer gpa.free(rendered);
+    try std.testing.expectEqualStrings("const other = @import(\"other.zig\");\n\n", rendered);
+    try std.testing.expectEqual(@as(usize, 1), doc.countKind(.decl_binding));
 }
 
 test "a new document is one insertion dot" {
