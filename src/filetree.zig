@@ -188,6 +188,26 @@ pub const State = struct {
     carrying: ?[]u8 = null,
     trash_count: usize = 0,
 
+    /// Scans `root_abs` and returns a ready state with collapsed folders.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, root_abs: []const u8) !State {
+        return .{
+            .gpa = gpa,
+            .snap = try scan(gpa, io, root_abs),
+            .expanded = std.StringHashMap(void).init(gpa),
+            .rows = .empty,
+        };
+    }
+
+    /// Re-scans the tree from disk, keeping expansion and focus. When the
+    /// focused entry disappeared, focus moves to its parent (restoreFocus).
+    pub fn rescan(self: *State, io: std.Io) !void {
+        const fresh = try scan(self.gpa, io, self.rootAbs());
+        var old = self.snap;
+        self.snap = fresh;
+        old.deinit();
+        try self.buildRows();
+    }
+
     pub fn deinit(self: *State) void {
         const gpa = self.gpa;
         self.snap.deinit();
@@ -223,13 +243,24 @@ pub const State = struct {
         return self.expanded.contains(abs);
     }
 
-    fn setExpanded(self: *State, abs: []const u8, on: bool) !void {
+    pub fn setExpanded(self: *State, abs: []const u8, on: bool) !void {
         if (on) {
             if (!self.expanded.contains(abs)) {
                 try self.expanded.put(try self.gpa.dupe(u8, abs), {});
             }
         } else if (self.expanded.fetchRemove(abs)) |removed| {
             self.gpa.free(removed.key);
+        }
+    }
+
+    /// Focuses the leading `[+]` inside a folder's listing.
+    pub fn focusLeadingPlus(self: *State, folder_abs: []const u8) void {
+        const idx = self.snap.findByAbs(folder_abs) orelse return;
+        for (self.rows.items, 0..) |r, i| {
+            if (r.tag == .plus and r.node == idx and r.plus_index == 0) {
+                self.setFocusRow(i);
+                return;
+            }
         }
     }
 
@@ -423,6 +454,13 @@ pub const State = struct {
     }
 
     // ---- open / carry -------------------------------------------------
+
+    /// Expands the ancestors of `abs`, rebuilds rows and focuses its entry.
+    pub fn focusEntry(self: *State, abs: []const u8) !void {
+        try self.expandAncestors(abs);
+        try self.buildRows();
+        if (self.findEntryRow(abs)) |r| self.setFocusRow(r);
+    }
 
     /// Opens the navigator focused on `current_file`, expanding its ancestors.
     /// Falls back to the first row when the file is not in the tree.

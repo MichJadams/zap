@@ -13,13 +13,21 @@ const document = @import("document.zig");
 const syntax = @import("syntax.zig");
 const catalog = @import("catalog.zig");
 const font_mod = @import("font.zig");
+const paths = @import("paths.zig");
+const fsops = @import("fsops.zig");
+const import_index = @import("import_index.zig");
+const refactor = @import("refactor.zig");
+const filetree = @import("filetree.zig");
+const text_entry = @import("text_entry.zig");
+const name_rules = @import("name_rules.zig");
+const watch = @import("watch.zig");
 
 pub const std_options: std.Options = .{ .log_level = .warn };
 
 const window_w: c_int = 900;
 const window_h: c_int = 700;
 
-const Screen = enum { welcome, editor };
+const Screen = enum { welcome, editor, navigator };
 const MenuLevel = enum {
     none,
     sections,
@@ -35,6 +43,16 @@ const MenuLevel = enum {
     /// Browsing the function tree for a call: namespaces, then functions.
     call_browse,
     typing,
+    /// Navigator: `file · folder`, from a `[+]` dot.
+    nav_create,
+    /// Navigator: `rename · move`, from Y on an entry.
+    nav_actions,
+    /// Navigator: the Recently deleted list.
+    trash,
+    /// Editor: quick fixes on a broken `@import`.
+    import_fix,
+    /// Editor: choosing a project file for a broken `@import`.
+    import_file,
 };
 
 const welcome_items = [_][]const u8{ "Create a new project", "Exit" };
@@ -71,6 +89,9 @@ const dot_suffix = [4]u8{ 0, 158, 115, 255 };
 const span_highlight_bg = [4]u8{ 205, 224, 245, 255 };
 const span_highlight_border = [4]u8{ 0, 114, 178, 255 };
 
+/// A broken `@import` (its file is gone) renders in red.
+const error_red = [4]u8{ 190, 38, 38, 255 };
+
 /// Syntax colours, tuned to sit on the white-gray page.
 const keyword_color = [4]u8{ 0, 92, 160, 255 };
 const builtin_color = [4]u8{ 122, 66, 158, 255 };
@@ -102,6 +123,27 @@ fn dotColor(kind: document.ControlKind) [4]u8 {
 
 /// Every dot is this diameter, whatever its type or focus state.
 const dot_diameter: c_int = 11;
+
+/// What the navigator's inline name field is doing.
+const Naming = struct {
+    mode: enum { none, create_file, create_folder, rename, restore } = .none,
+    /// Container folder for creates; parent folder for renames. Owned.
+    dir: ?[]u8 = null,
+    /// The entry being renamed. Owned.
+    target: ?[]u8 = null,
+    /// Original project-relative path of a trash entry being restored. Owned.
+    trash_origin: ?[]u8 = null,
+    trash_id: u64 = 0,
+    /// The row the inline field replaces while creating.
+    row: usize = 0,
+
+    fn clear(self: *Naming, gpa: std.mem.Allocator) void {
+        if (self.dir) |d| gpa.free(d);
+        if (self.target) |t| gpa.free(t);
+        if (self.trash_origin) |o| gpa.free(o);
+        self.* = .{};
+    }
+};
 
 const App = struct {
     window: *c.SDL_Window,
@@ -147,6 +189,49 @@ const App = struct {
     browse_len: usize = 0,
     /// Which source of functions is being browsed.
     browse_source: BrowseSource = .std,
+
+    // ---- file navigator ------------------------------------------------
+    /// Normalised absolute path of the file open in the editor. Owned.
+    current_file: ?[]u8 = null,
+    /// Most recently open files, most recent first. Owned strings.
+    recent_files: std.ArrayList([]u8) = .empty,
+    /// Project-wide import index; created with the first project.
+    index: ?import_index.Index = null,
+    /// Navigator state; rebuilt whenever the navigator opens.
+    nav: ?filetree.State = null,
+    watcher: ?watch.Watcher = null,
+    last_watch_poll: u64 = 0,
+    /// Right trigger state, read on button presses (RT + B opens the navigator).
+    rt_held: bool = false,
+
+    /// The name field's keyboard implementation (behind the TextEntry vtable).
+    name_kb: text_entry.Keyboard = .{},
+    naming: Naming = .{},
+    /// The pending rename/move preview, when one is on screen.
+    preview: ?refactor.Plan = null,
+    /// The "also rename bindings" toggle state in the preview.
+    preview_bindings: bool = true,
+
+    /// The Recently deleted list while its menu is open.
+    trash_list: []fsops.TrashEntry = &.{},
+    /// The import file picker's candidates (borrowed from the index) and
+    /// their display labels.
+    picker_files: [64][]const u8 = undefined,
+    picker_labels: [64][128]u8 = undefined,
+    picker_label_lens: [64]usize = undefined,
+    picker_count: usize = 0,
+    /// The import_module control the picker writes into.
+    picker_target: usize = 0,
+
+    /// `@import` strings in the current file whose target is missing.
+    missing: [8]struct { buf: [192]u8, len: usize } = undefined,
+    missing_len: usize = 0,
+
+    toast_buf: [192]u8 = undefined,
+    toast_len: usize = 0,
+    toast_until: u64 = 0,
+    /// First visible row of the navigator list (scrolling).
+    nav_scroll: usize = 0,
 
     fn browsePrefix(self: *const App) []const u8 {
         return self.browse_path[0..self.browse_len];
@@ -311,30 +396,753 @@ const App = struct {
         self.doc.setValue(index, buf[0..n]) catch {};
     }
 
-    /// Reads a file into the editable document. Failure leaves it empty, so the
-    /// editor still opens.
+    /// Reads a file into the editable document, marking up its relative-path
+    /// `@import` lines so they gain editable dots. Failure leaves it empty, so
+    /// the editor still opens.
     fn loadDocument(self: *App, path: []const u8) void {
-        var buf: [16 * 1024]u8 = undefined;
-        const source = std.Io.Dir.cwd().readFile(self.io, path, &buf) catch {
-            self.setStatus("could not read source", .{});
+        const cwd = std.Io.Dir.cwd();
+        const source = cwd.readFileAlloc(self.io, path, self.gpa, .unlimited) catch {
+            self.doc.seed("") catch {};
             return;
         };
-        self.doc.seed(source) catch {
-            self.setStatus("could not load source", .{});
+        defer self.gpa.free(source);
+        const marked = import_index.markupImports(self.gpa, source) catch {
+            self.doc.seed(source) catch self.setStatus("could not load source", .{});
+            return;
         };
+        defer self.gpa.free(marked);
+        self.doc.seed(marked) catch self.setStatus("could not load source", .{});
     }
 
+    /// Writes the document to the current file (autosave) and refreshes the
+    /// index entry for it. A file that vanished on disk is never resurrected.
     fn persist(self: *App) void {
-        const dir = self.project_dir orelse return;
-        const path = std.fs.path.join(self.gpa, &.{ dir, "src", "main.zig" }) catch return;
-        defer self.gpa.free(path);
+        const path = self.current_file orelse return;
+        if (!fsops.exists(self.io, path)) return;
         const body = self.doc.rendered(self.gpa) catch return;
         defer self.gpa.free(body);
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = body }) catch {
             self.setStatus("could not save file", .{});
+            return;
         };
+        if (self.index) |*idx| idx.updateFile(self.io, path) catch {};
+        self.refreshMissing();
+    }
+
+    /// Opens `abs` in the editor, flushing the current buffer first.
+    fn openFile(self: *App, abs: []const u8) void {
+        self.loadFile(abs, true);
+    }
+
+    /// Loads `abs` without flushing the current buffer (its file may be gone
+    /// or freshly rewritten by a transaction).
+    fn loadFile(self: *App, abs: []const u8, flush_first: bool) void {
+        if (flush_first) self.persist();
+        if (self.current_file) |cf| {
+            if (!paths.eql(cf, abs) and fsops.exists(self.io, cf)) {
+                self.pushRecent(cf);
+            }
+        }
+        const owned = self.gpa.dupe(u8, abs) catch return;
+        if (self.current_file) |cf| self.gpa.free(cf);
+        self.current_file = owned;
+        self.loadDocument(owned);
+        if (self.index) |*idx| idx.updateFile(self.io, owned) catch {};
+        self.refreshMissing();
+        self.setStatus("opened {s}", .{paths.basename(owned)});
+    }
+
+    fn pushRecent(self: *App, abs: []const u8) void {
+        for (self.recent_files.items, 0..) |rf, i| {
+            if (paths.eql(rf, abs)) {
+                self.gpa.free(rf);
+                _ = self.recent_files.orderedRemove(i);
+                break;
+            }
+        }
+        const dupe = self.gpa.dupe(u8, abs) catch return;
+        self.recent_files.insert(self.gpa, 0, dupe) catch {
+            self.gpa.free(dupe);
+            return;
+        };
+        while (self.recent_files.items.len > 16) {
+            if (self.recent_files.pop()) |old_rf| self.gpa.free(old_rf);
+        }
+    }
+
+    // ---- toasts ----------------------------------------------------------
+
+    fn showToast(self: *App, comptime fmt: []const u8, args: anytype) void {
+        const written = std.fmt.bufPrint(&self.toast_buf, fmt, args) catch return;
+        self.toast_len = written.len;
+        self.toast_until = c.SDL_GetTicks() + 4000;
+    }
+
+    fn toastText(self: *const App) []const u8 {
+        if (c.SDL_GetTicks() >= self.toast_until) return "";
+        return self.toast_buf[0..self.toast_len];
+    }
+
+    fn toastErr(self: *App, err: anyerror) void {
+        const msg = switch (err) {
+            error.DestinationExists => "an entry with that name already exists",
+            error.CannotMoveIntoSelf => "a folder can't move into itself",
+            error.ModuleRootViolation => "blocked: an import would leave its module root",
+            error.NoOp => "nothing to do",
+            error.OutOfMemory => "out of memory",
+            else => @errorName(err),
+        };
+        self.showToast("{s}", .{msg});
+    }
+
+    // ---- broken-import diagnostics ---------------------------------------
+
+    /// Recomputes which of the current file's imports point at missing files.
+    fn refreshMissing(self: *App) void {
+        self.missing_len = 0;
+        const cf = self.current_file orelse return;
+        const idx = self.index orelse return;
+        const entry = idx.entryFor(cf) orelse return;
+        for (entry.imports.items) |imp| {
+            if (!imp.missing) continue;
+            if (self.missing_len >= self.missing.len) break;
+            const n = @min(imp.raw.len, self.missing[self.missing_len].buf.len);
+            @memcpy(self.missing[self.missing_len].buf[0..n], imp.raw[0..n]);
+            self.missing[self.missing_len].len = n;
+            self.missing_len += 1;
+        }
+    }
+
+    fn isMissingImport(self: *const App, value: []const u8) bool {
+        for (self.missing[0..self.missing_len]) |m| {
+            if (std.mem.eql(u8, m.buf[0..m.len], value)) return true;
+        }
+        return false;
+    }
+
+    // ---- navigator --------------------------------------------------------
+
+    fn countTrash(self: *App) usize {
+        const root = self.project_dir orelse return 0;
+        const list = fsops.listTrash(self.io, self.gpa, root) catch return 0;
+        defer fsops.freeTrash(self.gpa, list);
+        return list.len;
+    }
+
+    fn refreshNav(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        nav.trash_count = self.countTrash();
+        nav.rescan(self.io) catch {};
+    }
+
+    /// RT + B: flush, scan, and show the file tree focused on the current file.
+    fn openNavigator(self: *App) void {
+        const root = self.project_dir orelse return;
+        self.persist();
+        if (self.index == null) {
+            self.index = import_index.Index.init(self.gpa, root) catch null;
+        }
+        if (self.index) |*idx| idx.refreshAll(self.io) catch {};
+        if (self.nav) |*n| n.deinit();
+        self.nav = filetree.State.init(self.gpa, self.io, root) catch null;
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        nav.trash_count = self.countTrash();
+        nav.openAt(self.current_file) catch {};
+        if (self.watcher) |*w| _ = w.poll(self.io); // re-baseline
+        self.naming.clear(self.gpa);
+        self.preview = null;
+        self.menu_level = .none;
+        self.nav_scroll = 0;
+        self.screen = .navigator;
+    }
+
+    /// B in the navigator: back to the editor when the current file still
+    /// exists, else to the most recent file that does, else stay.
+    fn closeNavigator(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        if (nav.carrying != null) {
+            nav.cancelCarry() catch {};
+            return;
+        }
+        if (self.current_file) |cf| {
+            if (fsops.exists(self.io, cf)) {
+                self.screen = .editor;
+                return;
+            }
+        }
+        for (self.recent_files.items) |rf| {
+            if (fsops.exists(self.io, rf)) {
+                self.loadFile(rf, false);
+                self.screen = .editor;
+                return;
+            }
+        }
+        self.showToast("no open file left - pick one", .{});
+    }
+
+    /// A in the navigator tree.
+    fn navActivate(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        const row = nav.focused() orelse return;
+        switch (row.tag) {
+            .root => {
+                if (nav.carrying != null) self.dropCarried();
+            },
+            .plus => {
+                if (nav.carrying != null) return;
+                self.naming.clear(self.gpa);
+                self.naming.dir = self.gpa.dupe(u8, nav.snap.get(row.node).abs) catch return;
+                self.naming.row = nav.focus_row;
+                openMenu(self, .nav_create);
+            },
+            .entry => {
+                const node = nav.snap.get(row.node);
+                if (nav.carrying != null) {
+                    self.dropCarried();
+                    return;
+                }
+                switch (node.kind) {
+                    .dir => {
+                        nav.toggleExpanded(node.abs) catch {};
+                        nav.buildRows() catch {};
+                    },
+                    .file => {
+                        self.openFile(node.abs);
+                        self.screen = .editor;
+                    },
+                }
+            },
+            .recently_deleted => {
+                const root = self.project_dir orelse return;
+                fsops.freeTrash(self.gpa, self.trash_list);
+                self.trash_list = fsops.listTrash(self.io, self.gpa, root) catch &.{};
+                if (self.trash_list.len == 0) {
+                    nav.trash_count = 0;
+                    nav.buildRows() catch {};
+                    return;
+                }
+                openMenu(self, .trash);
+            },
+        }
+    }
+
+    /// Y in the navigator tree.
+    fn navActions(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        if (nav.carrying != null) return;
+        const node = nav.focusedNode() orelse return;
+        if (node.pinned) {
+            self.showToast("{s} is protected", .{node.name});
+            return;
+        }
+        openMenu(self, .nav_actions);
+    }
+
+    /// X in the navigator: move the entry to the trash and report who still
+    /// imports it. Importers are deliberately left untouched.
+    fn navDelete(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        if (nav.carrying != null) return;
+        const row = nav.focused() orelse return;
+        if (row.tag != .entry) return;
+        const node = nav.snap.get(row.node);
+        if (node.pinned) {
+            self.showToast("{s} is protected", .{node.name});
+            return;
+        }
+        const root = self.project_dir orelse return;
+
+        // The rescan below frees the snapshot, so keep the bits we report on.
+        const target_abs = self.gpa.dupe(u8, node.abs) catch return;
+        defer self.gpa.free(target_abs);
+        const target_name = self.gpa.dupe(u8, node.name) catch return;
+        defer self.gpa.free(target_name);
+        const target_kind = node.kind;
+
+        // Who still imports it? (before it disappears from the index)
+        var importers_buf: [3][64]u8 = undefined;
+        var importer_names: [3][]const u8 = undefined;
+        var n_importers: usize = 0;
+        if (self.index) |*idx| {
+            var found = std.ArrayList(import_index.Importer).empty;
+            defer found.deinit(self.gpa);
+            idx.importersOf(target_abs, &found) catch {};
+            if (target_kind == .dir) idx.importsUnder(target_abs, &found) catch {};
+            for (found.items) |imp| {
+                if (n_importers >= 3) break;
+                const base = paths.basename(imp.file);
+                var seen = false;
+                for (importer_names[0..n_importers]) |prev| {
+                    if (std.mem.eql(u8, prev, base)) seen = true;
+                }
+                if (seen) continue;
+                const n = @min(base.len, importers_buf[n_importers].len);
+                @memcpy(importers_buf[n_importers][0..n], base[0..n]);
+                importer_names[n_importers] = importers_buf[n_importers][0..n];
+                n_importers += 1;
+            }
+        }
+
+        const n_files = if (target_kind == .dir) fsops.countFiles(self.io, self.gpa, target_abs) else 1;
+        const parent = paths.dirname(target_abs);
+
+        _ = fsops.trashItem(self.io, self.gpa, root, target_abs) catch |err| {
+            self.toastErr(err);
+            return;
+        };
+        if (self.index) |*idx| idx.refreshAll(self.io) catch {};
+        self.refreshMissing();
+
+        nav.trash_count = self.countTrash();
+        nav.rescan(self.io) catch {};
+        if (parent) |p| {
+            nav.expandAncestors(p) catch {};
+            nav.buildRows() catch {};
+            nav.focusEntry(p) catch {};
+        }
+
+        var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const rel_full = paths.relativeTo(self.gpa, root, target_abs) catch null;
+        defer if (rel_full) |r| self.gpa.free(r);
+        const shown = if (rel_full) |r|
+            (std.fmt.bufPrint(&rel_buf, "{s}", .{r}) catch target_name)
+        else
+            target_name;
+        const suffix = if (target_kind == .dir) "/" else "";
+
+        if (n_importers == 0) {
+            if (target_kind == .dir) {
+                self.showToast("Deleted {s}{s} ({d} files)", .{ shown, suffix, n_files });
+            } else {
+                self.showToast("Deleted {s}", .{shown});
+            }
+        } else if (target_kind == .dir) {
+            // ASCII '-' stands in for the spec's '·': the font atlas covers
+            // ASCII 32-126 only.
+            self.showToast("Deleted {s}{s} ({d} files) - still imported by {s}{s}{s}", .{
+                shown,          suffix,     n_files,        importer_names[0],
+                if (n_importers > 1) ", " else "",
+                if (n_importers > 1) importer_names[1] else "",
+            });
+        } else {
+            self.showToast("Deleted {s} - still imported by {s}{s}{s}", .{
+                shown,          importer_names[0],
+                if (n_importers > 1) ", " else "",
+                if (n_importers > 1) importer_names[1] else "",
+            });
+        }
+    }
+
+    fn focusNavEntry(self: *App, abs: []const u8) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        nav.focusEntry(abs) catch {};
+    }
+
+    // ---- naming -----------------------------------------------------------
+
+    fn startNameField(self: *App, initial: []const u8, sel_end: usize) void {
+        const validator = text_entry.Validator{ .func = validateNameCb, .data = self };
+        self.name_kb.textEntry().start(initial, 0, sel_end, validator);
+        _ = c.SDL_StartTextInput(self.window);
+    }
+
+    fn stopNameField(self: *App) void {
+        _ = c.SDL_StopTextInput(self.window);
+    }
+
+    fn beginRename(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        const node = nav.focusedNode() orelse return;
+        if (node.pinned) {
+            self.showToast("{s} is protected", .{node.name});
+            return;
+        }
+        self.naming.clear(self.gpa);
+        self.naming.target = self.gpa.dupe(u8, node.abs) catch return;
+        const parent = paths.dirname(node.abs) orelse self.rootAbs();
+        self.naming.dir = self.gpa.dupe(u8, parent) catch return;
+        // Files pre-select only the stem, so typing keeps the extension.
+        const sel = if (node.kind == .file) paths.stem(node.name).len else node.name.len;
+        self.naming.mode = .rename;
+        self.naming.row = nav.focus_row;
+        self.startNameField(node.name, sel);
+    }
+
+    fn rootAbs(self: *const App) []const u8 {
+        return self.project_dir orelse "";
+    }
+
+    fn cancelNaming(self: *App) void {
+        self.name_kb.textEntry().cancel();
+        self.stopNameField();
+        self.naming.clear(self.gpa);
+        self.naming.mode = .none;
+    }
+
+    fn confirmNaming(self: *App) void {
+        const text = self.name_kb.textEntry().confirm() orelse return; // invalid: stay
+        const new_name = self.gpa.dupe(u8, text) catch return;
+        defer self.gpa.free(new_name);
+        switch (self.naming.mode) {
+            .create_file => self.finishCreateFile(new_name),
+            .create_folder => self.finishCreateFolder(new_name),
+            .rename => self.finishRename(new_name),
+            .restore => self.finishRestore(new_name),
+            .none => {},
+        }
+    }
+
+    fn finishCreateFile(self: *App, new_name: []const u8) void {
+        const dir = self.naming.dir orelse return;
+        var final_buf: [256]u8 = undefined;
+        const final: []const u8 = if (paths.extension(new_name).len == 0)
+            std.fmt.bufPrint(&final_buf, "{s}.zig", .{new_name}) catch return
+        else
+            new_name;
+        const abs = paths.joinFwd(self.gpa, dir, final) catch return;
+        defer self.gpa.free(abs);
+
+        fsops.createFile(self.io, abs) catch |err| {
+            self.toastErr(err);
+            // Keep the field open so the user can fix the name.
+            self.name_kb.textEntry().start(new_name, 0, new_name.len, .{ .func = validateNameCb, .data = self });
+            return;
+        };
+        if (self.index) |*idx| idx.refreshAll(self.io) catch {};
+        self.stopNameField();
+        self.naming.clear(self.gpa);
+        // Open the new file and land on its first top-level dot.
+        self.openFile(abs);
+        self.cursor = 0;
+        self.screen = .editor;
+        self.showToast("created {s}", .{paths.basename(abs)});
+    }
+
+    fn finishCreateFolder(self: *App, new_name: []const u8) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        const dir = self.naming.dir orelse return;
+        const abs = paths.joinFwd(self.gpa, dir, new_name) catch return;
+        defer self.gpa.free(abs);
+
+        fsops.createDir(self.io, abs) catch |err| {
+            self.toastErr(err);
+            self.name_kb.textEntry().start(new_name, 0, new_name.len, .{ .func = validateNameCb, .data = self });
+            return;
+        };
+        self.stopNameField();
+        self.naming.clear(self.gpa);
+        // Show it expanded with its single [+], focused, ready for A.
+        nav.rescan(self.io) catch {};
+        nav.setExpanded(abs, true) catch {};
+        nav.buildRows() catch {};
+        nav.focusLeadingPlus(abs);
+        self.showToast("created {s}/", .{new_name});
+    }
+
+    fn finishRename(self: *App, new_name: []const u8) void {
+        const old = self.naming.target orelse return;
+        const dir = self.naming.dir orelse return;
+        const new_abs = paths.joinFwd(self.gpa, dir, new_name) catch return;
+        defer self.gpa.free(new_abs);
+
+        if (std.mem.eql(u8, old, new_abs)) {
+            self.cancelNaming();
+            return;
+        }
+        self.persist(); // every buffer is on disk before the transaction
+        if (self.index == null) {
+            self.cancelNaming();
+            return;
+        }
+        const idx = &self.index.?;
+        idx.refreshAll(self.io) catch {};
+
+        var plan = refactor.planOp(self.gpa, idx, self.io, old, new_abs, .{}) catch |err| {
+            self.toastErr(err);
+            // Back to the name field so the user can adjust.
+            self.startNameField(new_name, new_name.len);
+            return;
+        };
+        if (plan.blocked() or plan.hasExternalChanges()) {
+            self.preview_bindings = plan.binding_renames.items.len != 0;
+            self.preview = plan; // ownership moves to the preview
+            self.stopNameField();
+            return;
+        }
+        self.applyPlan(&plan, .{});
+        plan.deinit();
+        self.stopNameField();
+        self.naming.clear(self.gpa);
+        self.focusNavEntry(new_abs);
+    }
+
+    /// A while carrying: drop into the focused folder (or the project root).
+    fn dropCarried(self: *App) void {
+        if (self.nav == null) return;
+        const nav = &self.nav.?;
+        const target_dir = nav.dropTarget() orelse return;
+        const carried = nav.carrying orelse return;
+        const base_name = paths.basename(carried);
+        const dest = paths.joinFwd(self.gpa, target_dir, base_name) catch return;
+        defer self.gpa.free(dest);
+
+        if (paths.eql(dest, carried)) {
+            nav.cancelCarry() catch {};
+            return;
+        }
+        self.persist();
+        if (self.index == null) {
+            nav.cancelCarry() catch {};
+            return;
+        }
+        const idx = &self.index.?;
+        idx.refreshAll(self.io) catch {};
+
+        var plan = refactor.planOp(self.gpa, idx, self.io, carried, dest, .{}) catch |err| {
+            self.toastErr(err); // DestinationExists keeps the entry carried
+            return;
+        };
+        if (plan.blocked() or plan.hasExternalChanges()) {
+            self.preview_bindings = plan.binding_renames.items.len != 0;
+            self.preview = plan;
+            return;
+        }
+        const dest_dupe = self.gpa.dupe(u8, dest) catch {
+            plan.deinit();
+            return;
+        };
+        self.applyPlan(&plan, .{});
+        plan.deinit();
+        if (nav.carrying) |c2| self.gpa.free(c2);
+        nav.carrying = null;
+        self.refreshNav();
+        self.focusNavEntry(dest_dupe);
+        self.gpa.free(dest_dupe);
+    }
+
+    /// Runs the transaction and resynchronises the index, the navigator and
+    /// the open buffer.
+    fn applyPlan(self: *App, plan: *const refactor.Plan, opts: refactor.ApplyOptions) void {
+        // Where the open buffer's file lands, if it is part of the move.
+        var new_current_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var new_current: ?[]const u8 = null;
+        if (self.current_file) |cf| {
+            if (paths.eql(cf, plan.old_abs)) {
+                new_current = plan.new_abs;
+            } else if (plan.is_dir and paths.isInside(plan.old_abs, cf)) {
+                new_current = std.fmt.bufPrint(&new_current_buf, "{s}{s}", .{
+                    plan.new_abs,
+                    cf[plan.old_abs.len..],
+                }) catch null;
+            } else if (plan.touches(cf)) {
+                new_current = cf; // rewritten in place; reload it
+            }
+        }
+
+        refactor.apply(self.gpa, self.io, plan, opts) catch |err| {
+            self.toastErr(err);
+            return;
+        };
+        if (self.index) |*idx| idx.refreshAll(self.io) catch {};
+        if (new_current) |nc| self.loadFile(nc, false);
+        self.refreshNav();
+        self.showToast("done", .{});
+    }
+
+    fn applyPreview(self: *App) void {
+        const plan = self.preview orelse return;
+        if (plan.blocked()) {
+            self.showToast("blocked: an import would leave its module root", .{});
+            return;
+        }
+        const new_abs = self.gpa.dupe(u8, plan.new_abs) catch return;
+        defer self.gpa.free(new_abs);
+        const was_carrying = (self.nav != null and self.nav.?.carrying != null);
+        self.applyPlan(&plan, .{ .rename_bindings = self.preview_bindings });
+        self.preview.?.deinit();
+        self.preview = null;
+        self.stopNameField();
+        self.naming.clear(self.gpa);
+        if (was_carrying) {
+            const nav = &self.nav.?;
+            if (nav.carrying) |c2| self.gpa.free(c2);
+            nav.carrying = null;
+            self.refreshNav();
+        }
+        self.focusNavEntry(new_abs);
+    }
+
+    /// B in the preview: back to the name field (rename) or to carrying (move).
+    fn backFromPreview(self: *App) void {
+        if (self.preview) |*p| {
+            p.deinit();
+            self.preview = null;
+        }
+        if (self.naming.mode == .rename) {
+            // Reopen the field with the same target name.
+            const target = self.naming.target orelse return;
+            const base_name = paths.basename(target);
+            const sel = paths.stem(base_name).len;
+            self.startNameField(base_name, sel);
+            return;
+        }
+        // A move preview: the entry is still being carried.
+    }
+
+    fn finishRestore(self: *App, entered: []const u8) void {
+        const root = self.rootAbs();
+        const origin = self.naming.trash_origin orelse return;
+        const original_base = paths.basename(origin);
+        const entry = fsops.TrashEntry{ .id = self.naming.trash_id, .origin_rel = origin };
+        const new_name: ?[]const u8 = if (std.mem.eql(u8, entered, original_base)) null else entered;
+        const restored = fsops.restoreItem(self.io, self.gpa, root, entry, new_name) catch |err| {
+            self.toastErr(err);
+            return;
+        };
+        defer self.gpa.free(restored);
+        self.stopNameField();
+        self.naming.clear(self.gpa);
+        fsops.freeTrash(self.gpa, self.trash_list);
+        self.trash_list = &.{};
+        if (self.index) |*idx| idx.refreshAll(self.io) catch {};
+        self.refreshMissing();
+        self.refreshNav();
+        self.focusNavEntry(restored);
+        self.showToast("restored {s}", .{paths.basename(restored)});
+    }
+
+    /// The validator the name field calls on every change.
+    fn validateName(self: *App, text: []const u8) ?name_rules.Issue {
+        var siblings: [64][]const u8 = undefined;
+        var n: usize = 0;
+        var self_name: ?[]const u8 = null;
+
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (self.nav == null) return name_rules.validate(text, &.{}, null);
+        const nav = &self.nav.?;
+
+        const container: ?[]const u8 = switch (self.naming.mode) {
+            .create_file, .create_folder, .rename => self.naming.dir,
+            .restore => blk: {
+                const origin = self.naming.trash_origin orelse break :blk null;
+                const parent = paths.dirname(origin) orelse break :blk null;
+                break :blk std.fmt.bufPrint(&dir_buf, "{s}/{s}", .{ self.rootAbs(), parent }) catch null;
+            },
+            .none => null,
+        };
+        if (self.naming.mode == .rename) {
+            if (self.naming.target) |t| self_name = paths.basename(t);
+        }
+        if (container) |dir| {
+            if (nav.snap.findByAbs(dir)) |idx| {
+                for (nav.snap.children(idx)) |child| {
+                    if (n >= siblings.len) break;
+                    siblings[n] = nav.snap.get(child).name;
+                    n += 1;
+                }
+            }
+        }
+        return name_rules.validate(text, siblings[0..n], self_name);
+    }
+
+    /// The broken-import quick fixes (Y on a red import line).
+    fn editorY(self: *App) void {
+        if (self.doc.control(self.cursor)) |ctl| {
+            if (ctl.kind == .import_module and self.isMissingImport(self.doc.valueText(self.cursor))) {
+                self.edit_target = self.cursor;
+                openMenu(self, .import_fix);
+                return;
+            }
+        }
+        activateDot(self);
+    }
+
+    /// Builds the project-file picker for "point to another file".
+    fn buildImportPicker(self: *App) void {
+        self.picker_count = 0;
+        const idx = self.index orelse return;
+        const root = self.rootAbs();
+        var it = idx.files.keyIterator();
+        while (it.next()) |key_ptr| {
+            if (self.picker_count >= self.picker_files.len) break;
+            const abs = key_ptr.*;
+            const rel = paths.relativeTo(self.gpa, root, abs) catch continue;
+            defer self.gpa.free(rel);
+            const label = std.fmt.bufPrint(&self.picker_labels[self.picker_count], "{s}", .{rel}) catch continue;
+            self.picker_label_lens[self.picker_count] = label.len;
+            self.picker_files[self.picker_count] = abs;
+            self.picker_count += 1;
+        }
+    }
+
+    fn applyImportPick(self: *App) void {
+        if (self.menu_index >= self.picker_count) return;
+        const chosen = self.picker_files[self.menu_index];
+        const cf = self.current_file orelse return;
+        const rel = paths.relativeImport(self.gpa, cf, chosen) catch return;
+        defer self.gpa.free(rel);
+        self.doc.setValue(self.picker_target, rel) catch {
+            self.setStatus("could not set import", .{});
+            return;
+        };
+        self.persist();
+        self.menu_level = .none;
+        self.showToast("import points to {s}", .{rel});
+    }
+
+    /// Leaving the editor for the welcome screen closes the project: the
+    /// trash is emptied and the watcher retired.
+    fn closeProject(self: *App) void {
+        self.persist();
+        if (self.project_dir) |root| fsops.emptyTrash(self.io, self.gpa, root);
+        if (self.watcher) |*w| {
+            w.deinit();
+            self.watcher = null;
+        }
+        self.screen = .welcome;
+    }
+
+    /// Wires up the per-project state (current file, index, watcher) after a
+    /// project was created. `root_file` is the project's src/main.zig.
+    fn startProject(self: *App, root_file: []const u8) void {
+        // Release any previous project's state.
+        if (self.current_file) |cf| self.gpa.free(cf);
+        self.current_file = null;
+        for (self.recent_files.items) |rf| self.gpa.free(rf);
+        self.recent_files.clearRetainingCapacity();
+        if (self.index) |*idx| idx.deinit();
+        self.index = null;
+        if (self.nav) |*n| n.deinit();
+        self.nav = null;
+        if (self.watcher) |*w| w.deinit();
+        self.watcher = null;
+
+        const root = self.project_dir orelse return;
+        const cf = paths.normalizeAlloc(self.gpa, root_file) catch return;
+        self.current_file = cf;
+        self.index = import_index.Index.init(self.gpa, root) catch null;
+        if (self.index) |*idx| idx.refreshAll(self.io) catch {};
+        self.watcher = watch.Watcher.init(self.gpa, root) catch null;
+        if (self.watcher) |*w| _ = w.poll(self.io); // baseline
+        self.loadDocument(cf);
+        self.refreshMissing();
     }
 };
+
+/// The name field's validation callback, bridging the vtable to the App.
+fn validateNameCb(data: ?*anyopaque, text: []const u8) ?name_rules.Issue {
+    const app: *App = @ptrCast(@alignCast(data orelse return null));
+    return app.validateName(text);
+}
 
 /// Chooses a window size that is actually large on this display. Sizing in raw
 /// pixels is a trap: on a 200%-scaled panel a 900px window is physically small,
@@ -423,6 +1231,13 @@ pub fn main(init: std.process.Init) !void {
                         app.gamepad = null;
                     }
                 },
+                // The right trigger is a modifier (RT + B opens the navigator);
+                // its analog state is tracked here and read on button presses.
+                c.SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                    if (event.gaxis.axis == c.SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) {
+                        app.rt_held = event.gaxis.value > 16000;
+                    }
+                },
                 c.SDL_EVENT_GAMEPAD_BUTTON_DOWN => handleButton(&app, event.gbutton.button),
                 // Typed characters land in the input box. This same path will
                 // carry STT transcripts later.
@@ -433,6 +1248,19 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
+        // Poll the project directory once a second for external changes.
+        const now = c.SDL_GetTicks();
+        if (app.project_dir != null and now >= app.last_watch_poll + 1000) {
+            app.last_watch_poll = now;
+            if (app.watcher) |*w| {
+                if (w.poll(app.io)) {
+                    if (app.index) |*idx| idx.refreshAll(app.io) catch {};
+                    if (app.screen == .navigator) app.refreshNav();
+                    app.refreshMissing();
+                }
+            }
+        }
+
         render(&app);
         _ = c.SDL_RenderPresent(app.renderer);
     }
@@ -440,6 +1268,11 @@ pub fn main(init: std.process.Init) !void {
 
 /// Appends typed characters to the input box while it is open.
 fn handleTextInput(app: *App, text: []const u8) void {
+    // The navigator's name field owns typed characters while it is open.
+    if (app.screen == .navigator and app.naming.mode != .none and app.preview == null) {
+        app.name_kb.textEntry().insert(text);
+        return;
+    }
     if (app.menu_level != .typing) return;
     for (text) |ch| {
         if (app.typed_len >= app.typed.len) break;
@@ -449,6 +1282,16 @@ fn handleTextInput(app: *App, text: []const u8) void {
 }
 
 fn handleKey(app: *App, scancode: c_uint, mod: c.SDL_Keymod) void {
+    // While the navigator's name field is open, the keyboard belongs to it.
+    if (app.screen == .navigator and app.naming.mode != .none and app.preview == null) {
+        switch (scancode) {
+            c.SDL_SCANCODE_BACKSPACE => app.name_kb.textEntry().backspace(),
+            c.SDL_SCANCODE_RETURN => app.confirmNaming(),
+            c.SDL_SCANCODE_ESCAPE => app.cancelNaming(),
+            else => {},
+        }
+        return;
+    }
     // While typing, the keyboard belongs to the box, not the menus.
     if (app.menu_level == .typing) {
         switch (scancode) {
@@ -461,7 +1304,9 @@ fn handleKey(app: *App, scancode: c_uint, mod: c.SDL_Keymod) void {
         }
         return;
     }
-    _ = mod;
+
+    // Keyboard mirror of RT + B: hold Right Shift and press Escape/Backspace.
+    const rt_mirror = (mod & c.SDL_KMOD_RSHIFT) != 0;
 
     switch (scancode) {
         c.SDL_SCANCODE_DOWN => handleButton(app, c.SDL_GAMEPAD_BUTTON_DPAD_DOWN),
@@ -469,7 +1314,14 @@ fn handleKey(app: *App, scancode: c_uint, mod: c.SDL_Keymod) void {
         c.SDL_SCANCODE_RIGHT => handleButton(app, c.SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
         c.SDL_SCANCODE_LEFT => handleButton(app, c.SDL_GAMEPAD_BUTTON_DPAD_LEFT),
         c.SDL_SCANCODE_RETURN, c.SDL_SCANCODE_SPACE => handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH),
-        c.SDL_SCANCODE_ESCAPE, c.SDL_SCANCODE_BACKSPACE => handleButton(app, c.SDL_GAMEPAD_BUTTON_EAST),
+        c.SDL_SCANCODE_ESCAPE, c.SDL_SCANCODE_BACKSPACE => {
+            if (rt_mirror and app.screen == .editor and app.menu_level == .none) {
+                app.openNavigator();
+            } else {
+                handleButton(app, c.SDL_GAMEPAD_BUTTON_EAST);
+            }
+        },
+        c.SDL_SCANCODE_X => handleButton(app, c.SDL_GAMEPAD_BUTTON_WEST),
         c.SDL_SCANCODE_Y => handleButton(app, c.SDL_GAMEPAD_BUTTON_NORTH),
         else => {},
     }
@@ -492,12 +1344,17 @@ fn handleButton(app: *App, button: u8) void {
                 c.SDL_GAMEPAD_BUTTON_DPAD_LEFT => moveTo(app, app.doc.horizontal(app.cursor, -1)),
                 // A acts on the dot under the cursor: addition dots open the
                 // add menu, value dots open their own set of legal values.
-                c.SDL_GAMEPAD_BUTTON_SOUTH, c.SDL_GAMEPAD_BUTTON_NORTH => activateDot(app),
-                c.SDL_GAMEPAD_BUTTON_EAST => app.screen = .welcome,
+                c.SDL_GAMEPAD_BUTTON_SOUTH => activateDot(app),
+                // Y is A, except on a broken import line, where it offers fixes.
+                c.SDL_GAMEPAD_BUTTON_NORTH => app.editorY(),
+                // RT + B opens the file navigator; plain B closes the project.
+                c.SDL_GAMEPAD_BUTTON_EAST => {
+                    if (app.rt_held) app.openNavigator() else app.closeProject();
+                },
                 else => {},
             },
             // Every menu is a grid: the D-pad moves between boxes, A chooses.
-            .sections, .import_kind, .import_builtin, .function_kind, .edit_value, .declare_form, .define_kind, .call_browse => switch (button) {
+            .sections, .import_kind, .import_builtin, .function_kind, .edit_value, .declare_form, .define_kind, .call_browse, .import_fix, .import_file => switch (button) {
                 c.SDL_GAMEPAD_BUTTON_DPAD_LEFT => menuNavigate(app, -1, 0),
                 c.SDL_GAMEPAD_BUTTON_DPAD_RIGHT => menuNavigate(app, 1, 0),
                 c.SDL_GAMEPAD_BUTTON_DPAD_UP => menuNavigate(app, 0, -1),
@@ -512,6 +1369,55 @@ fn handleButton(app: *App, button: u8) void {
                 c.SDL_GAMEPAD_BUTTON_EAST => app.endTyping(),
                 else => {},
             },
+            .nav_create, .nav_actions, .trash => {},
+        },
+        .navigator => {
+            // The rename/move preview owns all buttons while it is open.
+            if (app.preview != null) {
+                switch (button) {
+                    c.SDL_GAMEPAD_BUTTON_SOUTH => app.applyPreview(),
+                    c.SDL_GAMEPAD_BUTTON_EAST => app.backFromPreview(),
+                    c.SDL_GAMEPAD_BUTTON_NORTH => app.preview_bindings = !app.preview_bindings,
+                    else => {},
+                }
+                return;
+            }
+            switch (app.menu_level) {
+                .none => {
+                    // The inline name field only confirms or cancels.
+                    if (app.naming.mode != .none) {
+                        switch (button) {
+                            c.SDL_GAMEPAD_BUTTON_SOUTH => app.confirmNaming(),
+                            c.SDL_GAMEPAD_BUTTON_EAST => app.cancelNaming(),
+                            else => {},
+                        }
+                        return;
+                    }
+                    if (app.nav == null) return;
+                    const nav = &app.nav.?;
+                    switch (button) {
+                        c.SDL_GAMEPAD_BUTTON_DPAD_DOWN => nav.moveDown(),
+                        c.SDL_GAMEPAD_BUTTON_DPAD_UP => nav.moveUp(),
+                        c.SDL_GAMEPAD_BUTTON_DPAD_RIGHT => nav.moveRight() catch {},
+                        c.SDL_GAMEPAD_BUTTON_DPAD_LEFT => nav.moveLeft() catch {},
+                        c.SDL_GAMEPAD_BUTTON_SOUTH => app.navActivate(),
+                        c.SDL_GAMEPAD_BUTTON_EAST => app.closeNavigator(),
+                        c.SDL_GAMEPAD_BUTTON_WEST => app.navDelete(),
+                        c.SDL_GAMEPAD_BUTTON_NORTH => app.navActions(),
+                        else => {},
+                    }
+                },
+                .nav_create, .nav_actions, .trash => switch (button) {
+                    c.SDL_GAMEPAD_BUTTON_DPAD_LEFT => menuNavigate(app, -1, 0),
+                    c.SDL_GAMEPAD_BUTTON_DPAD_RIGHT => menuNavigate(app, 1, 0),
+                    c.SDL_GAMEPAD_BUTTON_DPAD_UP => menuNavigate(app, 0, -1),
+                    c.SDL_GAMEPAD_BUTTON_DPAD_DOWN => menuNavigate(app, 0, 1),
+                    c.SDL_GAMEPAD_BUTTON_SOUTH => menuConfirm(app),
+                    c.SDL_GAMEPAD_BUTTON_EAST => menuBack(app),
+                    else => {},
+                },
+                else => {},
+            }
         },
     }
 }
@@ -643,6 +1549,33 @@ fn menuItems(app: *const App, out: []MenuItem) []MenuItem {
                 else
                     "namespace >";
                 out[n] = .{ .label = entry.label, .detail = detail };
+                n += 1;
+            }
+        },
+        .nav_create => for (menus.navigator_create) |item| {
+            out[n] = .{ .label = item };
+            n += 1;
+        },
+        .nav_actions => for (menus.navigator_actions) |item| {
+            out[n] = .{ .label = item };
+            n += 1;
+        },
+        .trash => {
+            for (app.trash_list, 0..) |entry, i| {
+                if (n >= out.len) break;
+                _ = i;
+                out[n] = .{ .label = entry.origin_rel, .detail = "A: restore" };
+                n += 1;
+            }
+        },
+        .import_fix => for (menus.import_fixes) |item| {
+            out[n] = .{ .label = item };
+            n += 1;
+        },
+        .import_file => {
+            for (0..app.picker_count) |i| {
+                if (n >= out.len) break;
+                out[n] = .{ .label = app.picker_labels[i][0..app.picker_label_lens[i]] };
                 n += 1;
             }
         },
@@ -920,6 +1853,75 @@ fn menuConfirm(app: *App) void {
             app.setBrowsePath(next);
             openMenu(app, .call_browse);
         },
+        .nav_create => {
+            // `naming.dir` was set when the `[+]` opened this menu.
+            app.naming.mode = if (app.menu_index == 0) .create_file else .create_folder;
+            app.menu_level = .none;
+            app.startNameField("", 0);
+        },
+        .nav_actions => {
+            app.menu_level = .none;
+            if (app.menu_index == 0) {
+                app.beginRename();
+            } else {
+                if (app.nav == null) return;
+                const nav = &app.nav.?;
+                _ = nav.startCarry() catch {};
+            }
+        },
+        .trash => {
+            if (app.menu_index >= app.trash_list.len) return;
+            const entry = app.trash_list[app.menu_index];
+            const root = app.rootAbs();
+            const restored = fsops.restoreItem(app.io, app.gpa, root, entry, null) catch |err| {
+                if (err == error.DestinationExists) {
+                    // Ask for a new name, then restore under it.
+                    app.menu_level = .none;
+                    app.naming.mode = .restore;
+                    app.naming.trash_id = entry.id;
+                    app.naming.trash_origin = app.gpa.dupe(u8, entry.origin_rel) catch return;
+                    const base = paths.basename(entry.origin_rel);
+                    app.startNameField(base, base.len);
+                    return;
+                }
+                app.toastErr(err);
+                return;
+            };
+            defer app.gpa.free(restored);
+            app.menu_level = .none;
+            fsops.freeTrash(app.gpa, app.trash_list);
+            app.trash_list = &.{};
+            if (app.index) |*idx| idx.refreshAll(app.io) catch {};
+            app.refreshMissing();
+            app.refreshNav();
+            app.focusNavEntry(restored);
+            app.showToast("restored {s}", .{paths.basename(restored)});
+        },
+        .import_fix => {
+            if (app.menu_index == 0) {
+                // Remove the whole import declaration.
+                app.doc.removeDeclaration(app.edit_target) catch {
+                    app.setStatus("could not remove import", .{});
+                    app.menu_level = .none;
+                    return;
+                };
+                app.persist();
+                const count = app.doc.controlCount();
+                if (app.cursor >= count) app.cursor = if (count == 0) 0 else count - 1;
+                app.menu_level = .none;
+                app.showToast("removed import", .{});
+            } else {
+                app.picker_target = app.edit_target;
+                app.buildImportPicker();
+                if (app.picker_count == 0) {
+                    app.menu_level = .none;
+                    app.setStatus("no project files to point at", .{});
+                    return;
+                }
+                openMenu(app, .import_file);
+            }
+        },
+        .import_file => app.applyImportPick(),
         else => {},
     }
 }
@@ -931,6 +1933,8 @@ fn menuBack(app: *App) void {
         .import_builtin => app.menu_level = .import_kind,
         .declare_form => app.menu_level = .edit_value,
         .define_kind => app.menu_level = .edit_value,
+        // The file picker backs out to the fix menu.
+        .import_file => openMenu(app, .import_fix),
         // B in the browser walks back one link, dropping the last segment.
         .call_browse => {
             const prefix = app.browsePrefix();
@@ -1153,7 +2157,7 @@ fn activateWelcome(app: *App) void {
             app.menu_level = .none;
             app.cursor = 0;
             app.resetImportName();
-            app.loadDocument(created.root_file);
+            app.startProject(created.root_file);
             app.gpa.free(created.root_file);
             app.setStatus("created src/main.zig", .{});
         },
@@ -1176,6 +2180,7 @@ fn render(app: *App) void {
     switch (app.screen) {
         .welcome => renderWelcome(app),
         .editor => renderEditor(app),
+        .navigator => renderNavigator(app),
     }
 }
 
@@ -1213,19 +2218,309 @@ fn renderEditor(app: *App) void {
 
     drawText(r, app.name(), 48, 14, 3, ink);
 
+    // Which file is open, and how to reach the navigator.
+    if (app.current_file) |cf| {
+        if (app.project_dir) |root| {
+            if (paths.isInside(root, cf)) {
+                var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (paths.relativeTo(app.gpa, root, cf)) |rel| {
+                    defer app.gpa.free(rel);
+                    if (std.fmt.bufPrint(&rel_buf, "{s}", .{rel})) |shown| {
+                        const x = 48 + @as(c_int, @intFromFloat(@round(active_font.widthAt(app.name(), sizeFor(3)))));
+                        drawText(r, shown, x + 24, 14 + lineHeight(3) - lineHeight(2), 2, muted);
+                    } else |_| {}
+                } else |_| {}
+            }
+        }
+    }
+
     // The file itself, with the current import's value highlighted.
     drawDocument(app);
 
     switch (app.menu_level) {
-        .none => drawText(r, "D-pad: move dot   A/Y: add or change   B: back", textLeft(), window_size.h - 76, 2, muted),
+        .none => drawText(r, "D-pad: move   A: add/change   Y: edit/fix   RT+B: files", textLeft(), window_size.h - 76, 2, muted),
         .typing => renderTyping(app),
         else => renderMenuGrid(app),
     }
 
     // Menus draw their own hint, so this only applies to the editor itself.
     if (app.menu_level == .none) {
-        drawText(r, "B: back", textLeft(), window_size.h - 40, 2, muted);
+        drawText(r, "B: close project", textLeft(), window_size.h - 40, 2, muted);
     }
+    drawToast(app);
+}
+
+/// The file navigator: the project tree as rows of entries and blue `[+]`
+/// insertion dots, drawn with the same dot shape and size as the editor's.
+fn renderNavigator(app: *App) void {
+    const r = app.renderer;
+
+    // The preview owns the whole screen while a rename/move is pending.
+    if (app.preview) |*plan| {
+        renderPreview(app, plan);
+        drawToast(app);
+        return;
+    }
+
+    // Grid menus (file/folder, rename/move, trash) also take over.
+    if (app.menu_level != .none) {
+        renderMenuGrid(app);
+        drawToast(app);
+        return;
+    }
+
+    const nav = &(app.nav orelse return);
+
+    // Header: a blue dot beside the project name.
+    const title_h = lineHeight(3);
+    setColor(r, dot_blue);
+    fillCircle(r, 30, @floatFromInt(14 + @divTrunc(title_h, 2)), 7);
+    drawText(r, app.name(), 48, 14, 3, ink);
+    const name_w = @as(c_int, @intFromFloat(@round(active_font.widthAt(app.name(), sizeFor(3)))));
+    drawText(r, "files", 48 + name_w + 24, 14 + lineHeight(3) - lineHeight(2), 2, muted);
+
+    // Row geometry with scrolling that keeps the focus visible.
+    const row_h = lineHeight(2);
+    const top = docTop();
+    const bottom_limit = window_size.h - 110;
+    const visible = @max(1, @divTrunc(bottom_limit - top, row_h));
+    if (nav.focus_row < app.nav_scroll) app.nav_scroll = nav.focus_row;
+    if (nav.focus_row >= app.nav_scroll + visible) {
+        app.nav_scroll = nav.focus_row - visible + 1;
+    }
+    const start = @min(app.nav_scroll, nav.rows.items.len);
+    const end = @min(nav.rows.items.len, start + visible);
+
+    const left = textLeft();
+    const indent: c_int = 36;
+    var y: c_int = top;
+    var label_buf: [320]u8 = undefined;
+
+    for (nav.rows.items[start..end], start..) |row, i| {
+        const focused = i == nav.focus_row;
+        const x = left + @as(c_int, @intCast(row.depth)) * indent;
+
+        // The inline name field replaces its row while naming.
+        if (app.naming.mode != .none and app.naming.row == i and
+            (app.naming.mode == .create_file or app.naming.mode == .create_folder or app.naming.mode == .rename))
+        {
+            drawNameField(app, x, y);
+            y += row_h;
+            continue;
+        }
+
+        switch (row.tag) {
+            .root => {
+                const label = "project root";
+                if (focused) drawSpanBox(r, x, y, spanWidth(label));
+                drawText(r, label, x, y, 2, if (focused) ink else accent);
+            },
+            .plus => {
+                const after = drawNavDot(r, x, y, focused);
+                if (focused) drawText(r, "new here", after + 8, y, 1, muted);
+            },
+            .entry => {
+                const node = nav.snap.get(row.node);
+                const label = std.fmt.bufPrint(&label_buf, "{s}{s}", .{
+                    node.name,
+                    if (node.kind == .dir) "/" else "",
+                }) catch node.name;
+                const carried = nav.carrying != null and paths.eql(nav.carrying.?, node.abs);
+                if (focused) drawSpanBox(r, x, y, spanWidth(label));
+                drawText(r, label, x, y, 2, if (carried) cell_border else ink);
+                if (carried) {
+                    drawText(r, " (carried)", x + spanWidth(label), y, 1, muted);
+                }
+                // The move ghost follows the focus.
+                if (focused) {
+                    if (nav.carrying) |carried_abs| {
+                        const ghost = std.fmt.bufPrint(&label_buf, "> {s}", .{paths.basename(carried_abs)}) catch null;
+                        if (ghost) |g| drawText(r, g, x + spanWidth(label) + 96, y, 2, muted);
+                    }
+                }
+            },
+            .recently_deleted => {
+                const label = std.fmt.bufPrint(&label_buf, "Recently deleted ({d})", .{nav.trash_count}) catch "Recently deleted";
+                if (focused) drawSpanBox(r, x, y, spanWidth(label));
+                drawText(r, label, x, y, 2, if (focused) ink else accent);
+            },
+        }
+        y += row_h;
+    }
+
+    // Hints.
+    const hint: []const u8 = if (app.naming.mode != .none)
+        "type a name   A/Enter: confirm   B/Esc: cancel"
+    else if (nav.carrying != null)
+        "D-pad: pick folder   A: drop here   B: cancel move"
+    else
+        "A: open / [+] new   X: delete   Y: rename/move   B: back";
+    drawText(r, hint, textLeft(), window_size.h - 76, 2, muted);
+    drawText(r, "RT+B opened this - B returns to the editor unchanged", textLeft(), window_size.h - 40, 1, muted);
+    drawToast(app);
+}
+
+/// A navigator insertion dot: the editor's dot shape and size, always blue
+/// (#0072B2). Focus adds the ring and changes nothing else.
+fn drawNavDot(r: *c.SDL_Renderer, x: c_int, y: c_int, focused: bool) c_int {
+    const cap = size_body * 0.72;
+    const cx = @as(f32, @floatFromInt(x + 2)) + @as(f32, @floatFromInt(dot_diameter)) / 2;
+    const cy = @as(f32, @floatFromInt(y)) + cap / 2;
+
+    setColor(r, dot_blue);
+    fillCircle(r, cx, cy, @as(f32, @floatFromInt(dot_diameter)) / 2);
+    if (focused) {
+        setColor(r, dot_ring);
+        strokeCircle(r, cx, cy, @as(f32, @floatFromInt(dot_diameter)) / 2 + 3);
+    }
+    return x + dot_diameter + 8;
+}
+
+/// The inline name field: text with caret and selection, and the live
+/// validation message underneath (red for errors, amber for the warning).
+fn drawNameField(app: *App, x: c_int, y: c_int) void {
+    const r = app.renderer;
+    const entry = app.name_kb.textEntry();
+    const text = entry.text();
+
+    const field_w = @max(@as(c_int, 280), spanWidth(text) + 32);
+    const field_h = lineHeight(2) + 10;
+    const field = c.SDL_FRect{
+        .x = @floatFromInt(x - 6),
+        .y = @floatFromInt(y - 5),
+        .w = @floatFromInt(field_w),
+        .h = @floatFromInt(field_h),
+    };
+    setColor(r, bg);
+    _ = c.SDL_RenderFillRect(r, &field);
+    setColor(r, span_highlight_border);
+    _ = c.SDL_RenderRect(r, &field);
+
+    // Selection highlight (the rename field starts with the stem selected).
+    const caret = entry.caret();
+    const sel_end = entry.selectionEnd();
+    if (caret != sel_end) {
+        const lo = @min(caret, sel_end);
+        const hi = @max(caret, sel_end);
+        const pre = active_font.widthAt(text[0..lo], size_body);
+        const sel_w = active_font.widthAt(text[lo..hi], size_body);
+        setColor(r, span_highlight_bg);
+        const sel_rect = c.SDL_FRect{
+            .x = @as(f32, @floatFromInt(x)) + pre,
+            .y = @floatFromInt(y),
+            .w = sel_w,
+            .h = size_body,
+        };
+        _ = c.SDL_RenderFillRect(r, &sel_rect);
+    }
+
+    _ = drawCodeText(r, text, x, y, ink);
+    const caret_x = x + @as(c_int, @intFromFloat(@round(active_font.widthAt(text[0..caret], size_body))));
+    setColor(r, span_highlight_border);
+    const caret_rect = c.SDL_FRect{
+        .x = @floatFromInt(caret_x + 1),
+        .y = @floatFromInt(y),
+        .w = 2,
+        .h = size_body,
+    };
+    _ = c.SDL_RenderFillRect(r, &caret_rect);
+
+    if (entry.issue()) |issue| {
+        const color = if (issue.isError()) error_red else number_color;
+        drawText(r, issue.message(), x, y + field_h, 1, color);
+    }
+}
+
+/// The rename/move preview: every file that changes, old text to new text,
+/// module-root violations in red, and the binding-rename toggle.
+fn renderPreview(app: *App, plan: *const refactor.Plan) void {
+    const r = app.renderer;
+    setColor(r, bg);
+    _ = c.SDL_RenderClear(r);
+
+    const root = app.rootAbs();
+    const left = textLeft();
+    var y: c_int = docTop();
+    var buf: [512]u8 = undefined;
+
+    const old_rel = paths.relativeTo(app.gpa, root, plan.old_abs) catch null;
+    defer if (old_rel) |o| app.gpa.free(o);
+    const new_rel = paths.relativeTo(app.gpa, root, plan.new_abs) catch null;
+    defer if (new_rel) |nrel| app.gpa.free(nrel);
+    const title = std.fmt.bufPrint(&buf, "{s} {s} -> {s}", .{
+        if (plan.is_dir) "Move folder" else "Rename",
+        old_rel orelse paths.basename(plan.old_abs),
+        new_rel orelse paths.basename(plan.new_abs),
+    }) catch "preview";
+    drawText(r, title, left, y, 3, accent);
+    y += lineHeight(3) + 8;
+
+    var line_buf: [512]u8 = undefined;
+    const bottom = window_size.h - 120;
+
+    const all_edits = [_][]const refactor.Edit{ plan.edits.items, plan.build_edits.items };
+    for (all_edits) |edits| {
+        for (edits) |e| {
+            if (y > bottom) break;
+            const file_rel = paths.relativeTo(app.gpa, root, e.file) catch continue;
+            defer app.gpa.free(file_rel);
+            const line = std.fmt.bufPrint(&line_buf, "{s}   \"{s}\" -> \"{s}\"", .{
+                file_rel, e.old_text, e.new_text,
+            }) catch continue;
+            drawText(r, line, left, y, 2, ink);
+            y += lineHeight(2);
+        }
+    }
+    for (plan.violations.items) |v| {
+        if (y > bottom) break;
+        const file_rel = paths.relativeTo(app.gpa, root, v.file) catch continue;
+        defer app.gpa.free(file_rel);
+        const line = std.fmt.bufPrint(&line_buf, "{s}   \"{s}\" -> \"{s}\"  leaves module root", .{
+            file_rel, v.old_text, v.new_text,
+        }) catch continue;
+        drawText(r, line, left, y, 2, error_red);
+        y += lineHeight(2);
+    }
+
+    // The binding-rename toggle, pre-selected.
+    if (plan.binding_renames.items.len != 0) {
+        const b = plan.binding_renames.items[0];
+        y += 8;
+        const toggle = std.fmt.bufPrint(&line_buf, "[{s}] Also rename bindings named `{s}` -> `{s}` ({d})", .{
+            if (app.preview_bindings) "x" else " ",
+            b.old_name,
+            b.new_name,
+            plan.binding_renames.items.len,
+        }) catch null;
+        if (toggle) |t| drawText(r, t, left, y, 2, if (app.preview_bindings) ink else muted);
+        y += lineHeight(2);
+    }
+
+    if (plan.blocked()) {
+        drawText(r, "A disabled: an import would leave its module root", left, window_size.h - 110, 2, error_red);
+    }
+    drawText(r, "A: apply   Y: toggle bindings   B: back", left, window_size.h - 76, 2, muted);
+}
+
+/// The transient message strip.
+fn drawToast(app: *App) void {
+    const t = app.toastText();
+    if (t.len == 0) return;
+    const r = app.renderer;
+    const w = @as(c_int, @intFromFloat(@round(active_font.widthAt(t, size_body)))) + 48;
+    const x = @max(24, @divTrunc(window_size.w - w, 2));
+    const y = window_size.h - 160;
+    setColor(r, panel);
+    const rect = c.SDL_FRect{
+        .x = @floatFromInt(x),
+        .y = @floatFromInt(y),
+        .w = @floatFromInt(w),
+        .h = @floatFromInt(lineHeight(2) + 20),
+    };
+    _ = c.SDL_RenderFillRect(r, &rect);
+    setColor(r, cell_border);
+    _ = c.SDL_RenderRect(r, &rect);
+    drawText(r, t, x + 24, y + 10, 2, ink);
 }
 
 /// The name input box. Typed characters accumulate here; once the microphone
@@ -1341,8 +2636,15 @@ fn drawDocument(app: *App) void {
                 var n: usize = 0;
                 while (n < value.len and n < visible.len) : (n += 1) visible[n] = value[n];
                 syntax.classify(visible[0..n], classes[0..n]);
-                // A focused span switches to plain ink so the box reads clearly.
-                x = drawSyntaxText(r, visible[0..n], classes[0..n], x, y, if (active) ink else null);
+                // A broken import reads red; otherwise a focused span switches
+                // to plain ink so the box reads clearly.
+                const override: ?[4]u8 = if (kind == .import_module and app.isMissingImport(value))
+                    error_red
+                else if (active)
+                    ink
+                else
+                    null;
+                x = drawSyntaxText(r, visible[0..n], classes[0..n], x, y, override);
             }
 
             ctl_index += 1;
@@ -1594,6 +2896,11 @@ fn menuTitle(app: *const App) []const u8 {
         .define_kind => "define",
         .call_browse => if (app.browse_source == .methods) "method" else "call",
         .typing => "name",
+        .nav_create => "new",
+        .nav_actions => "actions",
+        .trash => "recently deleted",
+        .import_fix => "fix import",
+        .import_file => "point to file",
         .none => "",
     };
 }
@@ -1704,6 +3011,16 @@ fn setColor(r: *c.SDL_Renderer, color: [4]u8) void {
 fn deinit(app: *App) void {
     app.font.deinit();
     app.doc.deinit();
+    // Navigator-owned resources.
+    if (app.current_file) |cf| app.gpa.free(cf);
+    for (app.recent_files.items) |rf| app.gpa.free(rf);
+    app.recent_files.deinit(app.gpa);
+    if (app.index) |*idx| idx.deinit();
+    if (app.nav) |*n| n.deinit();
+    if (app.watcher) |*w| w.deinit();
+    if (app.preview) |*p| p.deinit();
+    fsops.freeTrash(app.gpa, app.trash_list);
+    app.naming.clear(app.gpa);
     if (app.project_dir) |d| app.gpa.free(d);
     if (app.gamepad) |g| c.SDL_CloseGamepad(g);
     c.SDL_DestroyRenderer(app.renderer);

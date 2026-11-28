@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const fsops = @import("fsops.zig");
 
 pub const app_dir_name = "zag";
 
@@ -63,6 +64,9 @@ pub fn create(
     const dir = try uniqueDir(gpa, io, root, name);
     errdefer gpa.free(dir);
     try cwd.createDirPath(io, dir);
+
+    // The project's own ignore file keeps Zap's local state out of git.
+    try fsops.ensureGitignore(io, gpa, dir);
 
     const root_file = try std.fs.path.join(gpa, &.{ dir, "src", "main.zig" });
     errdefer gpa.free(root_file);
@@ -155,6 +159,13 @@ test "create writes only a source file" {
     var build_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const build_zig = try std.fmt.bufPrintSentinel(&build_path_buf, "{s}{s}build.zig", .{ created.dir, std.fs.path.sep_str }, 0);
     try std.testing.expectError(error.FileNotFound, cwd.access(io, build_zig, .{}));
+
+    // Project creation ignores Zap's local state directory.
+    var ignore_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const gitignore = try std.fmt.bufPrintSentinel(&ignore_buf, "{s}{s}.gitignore", .{ created.dir, std.fs.path.sep_str }, 0);
+    var ignore_content: [256]u8 = undefined;
+    const ignore = try cwd.readFile(io, gitignore, &ignore_content);
+    try std.testing.expect(std.mem.indexOf(u8, ignore, ".zap/") != null);
 
     // A second project with the same name must not collide with the first.
     const second = try create(io, gpa, &env, "brave_otter");

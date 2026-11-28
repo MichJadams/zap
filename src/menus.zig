@@ -117,6 +117,15 @@ pub const declaration_forms = [_]struct {
     .{ .label = "destructure", .detail = "const a, const b = value;" },
 };
 
+/// The file navigator's `[+]` dot menu.
+pub const navigator_create = [_][]const u8{ "file", "folder" };
+
+/// The file navigator's Y actions menu.
+pub const navigator_actions = [_][]const u8{ "rename", "move" };
+
+/// Quick fixes offered on a broken `@import` line.
+pub const import_fixes = [_][]const u8{ "remove import", "point to another file" };
+
 test "every section is presented" {
     try std.testing.expectEqual(@as(usize, 8), sections.len);
 }

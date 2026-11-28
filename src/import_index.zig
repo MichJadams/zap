@@ -118,6 +118,17 @@ pub const Index = struct {
         return self.files.getPtr(key);
     }
 
+    /// Looks up an entry by normalised absolute path, folding case when the
+    /// platform needs it.
+    pub fn entryFor(self: *const Index, abs: []const u8) ?*const FileEntry {
+        var key_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{s}", .{abs}) catch return null;
+        if (paths.paths_ignore_case) {
+            for (key) |*ch| ch.* = std.ascii.toLower(ch.*);
+        }
+        return self.files.getPtr(key);
+    }
+
     /// Re-reads one file from disk and rebuilds its entry.
     pub fn updateFile(self: *Index, io: std.Io, abs_path: []const u8) !void {
         const normalized = try paths.normalizeAlloc(self.gpa, abs_path);
