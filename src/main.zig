@@ -2150,7 +2150,14 @@ fn activateWelcome(app: *App) void {
                 app.setStatus("could not create project: {s}", .{@errorName(err)});
                 return;
             };
-            app.project_dir = created.dir;
+            // Store the root with normalised (forward-slash) separators so it
+            // matches every other path in the app on every platform.
+            if (paths.normalizeAlloc(app.gpa, created.dir)) |norm| {
+                app.gpa.free(created.dir);
+                app.project_dir = norm;
+            } else |_| {
+                app.project_dir = created.dir;
+            }
             @memcpy(app.project_name[0..wanted.len], wanted);
             app.project_name_len = wanted.len;
             app.screen = .editor;
@@ -3040,17 +3047,19 @@ fn runSelftest(app: *App, io: std.Io) !void {
         std.log.err("selftest project creation failed: {s}", .{@errorName(err)});
         return err;
     };
-    // Transfer `dir` ownership to the app so persist() works; `root_file` is
-    // not needed here, so free just that.
-    app.project_dir = created.dir;
-    app.gpa.free(created.root_file);
+    // Transfer `dir` ownership to the app; startProject wires up the current
+    // file, the import index and the watcher. Normalise separators so the root
+    // matches every other path.
+    if (paths.normalizeAlloc(app.gpa, created.dir)) |norm| {
+        app.gpa.free(created.dir);
+        app.project_dir = norm;
+    } else |_| {
+        app.project_dir = created.dir;
+    }
     @memcpy(app.project_name[0.."snappy_ferret".len], "snappy_ferret");
     app.project_name_len = "snappy_ferret".len;
-
-    // Start from the project's real source file.
-    const root_path = try std.fs.path.join(app.gpa, &.{ app.project_dir.?, "src", "main.zig" });
-    defer app.gpa.free(root_path);
-    app.loadDocument(root_path);
+    app.startProject(created.root_file);
+    app.gpa.free(created.root_file);
 
     app.screen = .welcome;
     app.welcome_index = 0;
@@ -3210,6 +3219,118 @@ fn runSelftest(app: *App, io: std.Io) !void {
     app.menu_index = 0;
     menuConfirm(app);
     try capture(app, "call-inserted");
+
+    // ---- the file navigator ------------------------------------------------
+    // RT+B opens the tree, focused on the current file.
+    app.menu_level = .none;
+    app.openNavigator();
+    try capture(app, "navigator-tree");
+
+    // A on the root's leading [+] opens the file/folder menu.
+    {
+        const nav = &app.nav.?;
+        nav.setFocusRow(0);
+    }
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH);
+    try capture(app, "navigator-create-menu");
+
+    // "file" + a typed name: the inline field replaces the dot.
+    app.menu_index = 0;
+    menuConfirm(app);
+    handleTextInput(app, "physics");
+    try capture(app, "navigator-naming");
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH); // confirm; gains ".zig"
+    try capture(app, "navigator-created-file"); // editor opens the new file
+
+    // Back to the navigator; Y on the new file offers rename/move.
+    app.openNavigator();
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_NORTH);
+    try capture(app, "navigator-actions-menu");
+    app.menu_index = 0; // rename
+    menuConfirm(app);
+    // The stem is pre-selected, so typing replaces just "physics".
+    handleTextInput(app, "motion");
+    try capture(app, "navigator-rename-field");
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH); // no importers: applies now
+    try capture(app, "navigator-renamed");
+
+    // X deletes the file to the trash; the toast reports it.
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_WEST);
+    try capture(app, "navigator-deleted-toast");
+
+    // The Recently deleted row lists it; A restores it.
+    {
+        const nav = &app.nav.?;
+        nav.setFocusRow(nav.rows.items.len - 1);
+    }
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH);
+    try capture(app, "navigator-trash-menu");
+    app.menu_index = 0;
+    menuConfirm(app);
+    try capture(app, "navigator-restored");
+
+    // B returns to the editor, which still shows the restored file.
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_EAST);
+    try capture(app, "navigator-closed");
+
+    // ---- rename with an importer: preview, apply, delete, quick fix ----
+    // Create math.zig through the navigator's [+] dot.
+    app.openNavigator();
+    {
+        const nav = &app.nav.?;
+        nav.setFocusRow(0); // the root's leading [+]
+    }
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH);
+    app.menu_index = 0; // file
+    menuConfirm(app);
+    handleTextInput(app, "math");
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH); // editor opens math.zig
+
+    // Create utils.zig the same way, then have it import math.zig.
+    app.openNavigator();
+    {
+        const nav = &app.nav.?;
+        nav.setFocusRow(0);
+    }
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH);
+    app.menu_index = 0;
+    menuConfirm(app);
+    handleTextInput(app, "utils");
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH); // editor opens utils.zig
+    _ = app.doc.addImport("math", "math.zig") catch {};
+    app.persist();
+
+    // Rename math.zig -> vector.zig: utils.zig's import makes a preview with
+    // the binding toggle appear before anything is applied.
+    app.openNavigator();
+    {
+        const math = try paths.joinFwd(app.gpa, app.project_dir.?, "math.zig");
+        defer app.gpa.free(math);
+        app.focusNavEntry(math);
+        handleButton(app, c.SDL_GAMEPAD_BUTTON_NORTH); // Y -> rename/move
+        app.menu_index = 0; // rename
+        menuConfirm(app);
+        handleTextInput(app, "vector"); // replaces the selected stem
+        try capture(app, "navigator-rename-stem");
+        handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH); // confirm -> preview
+    }
+    try capture(app, "navigator-preview");
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_SOUTH); // A applies the transaction
+    try capture(app, "navigator-preview-applied");
+
+    // Delete vector.zig; the toast names utils.zig as still importing it.
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_WEST);
+    try capture(app, "navigator-deleted-importer-toast");
+
+    // Back in the editor the broken import renders red, and Y offers fixes.
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_EAST);
+    app.cursor = app.doc.firstOfKind(.import_module) orelse app.cursor;
+    try capture(app, "editor-broken-import");
+    handleButton(app, c.SDL_GAMEPAD_BUTTON_NORTH); // Y -> fix menu
+    try capture(app, "editor-import-fix-menu");
+    app.menu_index = 0; // remove import
+    menuConfirm(app);
+    try capture(app, "editor-import-removed");
 
     const rendered = try app.doc.rendered(app.gpa);
     defer app.gpa.free(rendered);
