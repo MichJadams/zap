@@ -3238,4 +3238,14 @@ test {
     _ = projects;
     _ = menus;
     _ = document;
+    _ = syntax;
+    _ = catalog;
+    _ = paths;
+    _ = fsops;
+    _ = import_index;
+    _ = refactor;
+    _ = filetree;
+    _ = text_entry;
+    _ = name_rules;
+    _ = watch;
 }
